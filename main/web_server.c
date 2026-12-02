@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -75,11 +76,19 @@ static int ws_send_text(int fd, const char *text)
         .len = strlen(text),
     };
     if (xSemaphoreTake(s_ws_lock, pdMS_TO_TICKS(1000)) != pdTRUE) {
-        return -1;
+        return -2;   /* lock busy: not a client error */
     }
     esp_err_t err = httpd_ws_send_frame_async(s_server, fd, &frame);
     xSemaphoreGive(s_ws_lock);
     return err == ESP_OK ? 0 : -1;
+}
+
+static void ws_close_fn(httpd_handle_t hd, int sockfd)
+{
+    (void)hd;
+    if (s_ws_fd == sockfd) {
+        s_ws_fd = -1;
+    }
 }
 
 static void ws_reply(httpd_req_t *req, const char *text)
@@ -142,7 +151,7 @@ static void update_status(void)
     snprintf(s_status_json, sizeof(s_status_json),
              "{\"type\":\"status\",\"mode\":\"%s\",\"w\":%u,\"h\":%u,"
              "\"col\":%u,\"row\":%u,\"hb\":%u,\"vb\":%u,\"rb\":%u,\"exp\":%u,\"gain\":%u,"
-             "\"running\":%d,\"crc\":%d,\"rn\":%d,\"vsy\":%.2f,\"dma\":%.2f,\"app\":%.2f,"
+             "\"running\":%d,\"crc\":%d,\"rn\":%d,\"capfps\":%u,\"vsy\":%.2f,\"dma\":%.2f,\"app\":%.2f,"
              "\"drops\":%lu,\"proc\":%lu,\"stream\":%d,\"div\":%u,\"tfps\":%u,\"pack\":%d,"
              "\"sfps\":%.2f,\"tx\":%lu,\"txb\":%lu,\"pub\":%lu,\"sdropped\":%lu,"
              "\"rssi\":%d,\"heap\":%u}",
@@ -151,7 +160,7 @@ static void update_status(void)
              cs.mode.col_start, cs.mode.row_start,
              cs.mode.hblank, cs.mode.vblank, cs.mode.row_bin,
              cs.mode.exposure, cs.mode.gain,
-             cs.running, cs.crc, cs.row_noise, vsy, dma, app,
+             cs.running, cs.crc, cs.row_noise, cs.cap_fps, vsy, dma, app,
              (unsigned long)st.drops, (unsigned long)st.proc_avg_us,
              cs.stream_enabled, cs.stream_div, cs.stream_fps,
              cs.stream_pack4 ? 4 : 8,
@@ -160,10 +169,70 @@ static void update_status(void)
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
 
     if (s_ws_fd >= 0) {
-        if (ws_send_text(s_ws_fd, s_status_json) != 0) {
-            s_ws_fd = -1;
-        }
+        /* Status text is best-effort.  A full socket buffer used to be
+         * treated as a client failure and closed the session, which made the
+         * browser reconnect in a tight loop until httpd_accept_conn ran out
+         * of sockets (ENFILE).  Just skip this update instead. */
+        (void)ws_send_text(s_ws_fd, s_status_json);
     }
+}
+
+/* Send the whole buffer, retrying partial writes.  The httpd default send
+ * performs a single send() and httpd_ws_send_frame_async drops the rest as
+ * soon as SO_SNDTIMEO expires.  For a 100-360 KB video frame that truncates
+ * the WebSocket frame, and the client then uses the next frame's bytes to
+ * complete it, which shifts the bottom rows of the picture. */
+static int ws_send_all(int fd, const uint8_t *data, size_t len, size_t *written)
+{
+    size_t off = 0;
+    int64_t deadline = esp_timer_get_time() + 800000;
+    while (off < len) {
+        int n = send(fd, data + off, len - off, 0);
+        if (n > 0) {
+            off += (size_t)n;
+            *written += (size_t)n;
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+            if (esp_timer_get_time() > deadline) {
+                return -1;
+            }
+            vTaskDelay(pdMS_TO_TICKS(1));
+            continue;
+        }
+        return -1;
+    }
+    return 0;
+}
+
+static int ws_send_binary(int fd, const uint8_t *payload, size_t len)
+{
+    uint8_t hdr[10] = {0};
+    size_t hn;
+    size_t written = 0;
+    hdr[0] = 0x82; /* FIN + binary */
+    if (len <= 125) {
+        hdr[1] = (uint8_t)len;
+        hn = 2;
+    } else if (len <= 65535) {
+        hdr[1] = 126;
+        hdr[2] = (uint8_t)(len >> 8);
+        hdr[3] = (uint8_t)(len & 0xff);
+        hn = 4;
+    } else {
+        hdr[1] = 127;
+        for (int i = 0; i < 8; i++) {
+            hdr[2 + i] = (uint8_t)(len >> (56 - 8 * i));
+        }
+        hn = 10;
+    }
+    if (ws_send_all(fd, hdr, hn, &written) != 0) {
+        return written ? -1 : 1;   /* 1 = nothing sent, transient */
+    }
+    if (ws_send_all(fd, payload, len, &written) != 0) {
+        return written ? -1 : 1;
+    }
+    return 0;
 }
 
 static void stream_task(void *arg)
@@ -207,23 +276,23 @@ static void stream_task(void *arg)
         memcpy(s_tx_buf, &hdr, sizeof(hdr));
         memcpy(s_tx_buf + sizeof(hdr), frame.data, pixels);
 
-        httpd_ws_frame_t ws = {
-            .final = true,
-            .fragmented = false,
-            .type = HTTPD_WS_TYPE_BINARY,
-            .payload = s_tx_buf,
-            .len = sizeof(hdr) + pixels,
-        };
-        esp_err_t err = ESP_FAIL;
+        int sr = -2;
         if (xSemaphoreTake(s_ws_lock, pdMS_TO_TICKS(1000)) == pdTRUE) {
-            err = httpd_ws_send_frame_async(s_server, fd, &ws);
+            sr = ws_send_binary(fd, s_tx_buf, sizeof(hdr) + pixels);
             xSemaphoreGive(s_ws_lock);
         }
         mt9v_capture_stream_release(&frame);
 
-        if (err != ESP_OK) {
+        if (sr == -1) {
+            /* Some bytes of the frame reached the socket: the WS frame is
+             * broken, so close and let the browser reconnect. */
+            httpd_sess_trigger_close(s_server, fd);
             s_ws_fd = -1;
             vTaskDelay(pdMS_TO_TICKS(20));
+        } else if (sr == 1 || sr == -2) {
+            /* Nothing sent (transient congestion) or lock busy: drop the
+             * frame but keep the session alive. */
+            vTaskDelay(1);
         } else {
             s_tx_frames++;
             s_tx_bytes += sizeof(hdr) + pixels;
@@ -281,6 +350,18 @@ static void handle_command(httpd_req_t *req, char *line)
                             ? camera_start() : camera_stop();
         snprintf(reply, sizeof(reply), "{\"type\":\"ack\",\"ok\":%s,\"cmd\":\"%s\"}",
                  err == ESP_OK ? "true" : "false", cmd);
+        ws_reply(req, reply);
+        return;
+    }
+
+    if (strcmp(cmd, "capfps") == 0) {
+        char *v = strtok_r(NULL, " \t\r\n", &save);
+        int fps = v ? atoi(v) : 0;
+        if (fps < 0) fps = 0;
+        esp_err_t err = camera_set_capture_fps((uint16_t)fps);
+        snprintf(reply, sizeof(reply),
+                 "{\"type\":\"ack\",\"ok\":%s,\"cmd\":\"capfps\",\"fps\":%d,\"msg\":\"%s\"}",
+                 err == ESP_OK ? "true" : "false", fps, esp_err_to_name(err));
         ws_reply(req, reply);
         return;
     }
@@ -358,25 +439,6 @@ static void handle_command(httpd_req_t *req, char *line)
                                              : camera_write_reg((uint16_t)reg, (uint16_t)val);
         snprintf(reply, sizeof(reply), "{\"type\":\"ack\",\"ok\":%s,\"cmd\":\"setreg\"}",
                  err == ESP_OK ? "true" : "false");
-        ws_reply(req, reply);
-        return;
-    }
-
-    if (strcmp(cmd, "href") == 0) {
-        char *v = strtok_r(NULL, " \t\r\n", &save);
-        int ms = v ? atoi(v) : 1000;
-        if (ms < 100) ms = 100;
-        mt9v_capture_set_href_enabled(true);
-        mt9v_capture_reset_stats();
-        vTaskDelay(pdMS_TO_TICKS(ms));
-        mt9v_capture_stats_t st;
-        mt9v_capture_get_stats(&st);
-        mt9v_capture_set_href_enabled(false);
-        snprintf(reply, sizeof(reply),
-                 "{\"type\":\"href\",\"edges\":%lu,\"vsy\":%lu,\"fps\":%.2f,\"lines\":%.2f}",
-                 (unsigned long)st.href_edges, (unsigned long)st.vsy_edges,
-                 st.vsy_edges * 1000.0 / ms,
-                 st.vsy_edges ? (double)st.href_edges / (double)st.vsy_edges : 0.0);
         ws_reply(req, reply);
         return;
     }
@@ -617,8 +679,12 @@ esp_err_t web_server_start(void)
     config.core_id = 0;
     config.task_priority = 5;
     config.stack_size = 8192;
-    config.max_open_sockets = 4;
+    /* lwIP's max socket count (10) minus the 3 the HTTP server uses
+     * internally allows at most 7 sessions; 6 leaves a spare for the rest of
+     * the system. */
+    config.max_open_sockets = 6;
     config.lru_purge_enable = true;
+    config.close_fn = ws_close_fn;
     if (httpd_start(&s_server, &config) != ESP_OK) {
         ESP_LOGE(TAG, "httpd_start failed");
         return ESP_FAIL;

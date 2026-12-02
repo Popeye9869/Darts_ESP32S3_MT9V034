@@ -18,8 +18,6 @@ static const mt9v034_mode_t *const s_presets[] = {
     &mt9v034_mode_752x60,
     &mt9v034_mode_376x240,
     &mt9v034_mode_188x120,
-    &mt9v034_mode_188x120_bin4,
-    &mt9v034_mode_376x240_bin2,
     &mt9v034_mode_80x60,
     &mt9v034_mode_80x30,
     &mt9v034_mode_80x15,
@@ -31,7 +29,7 @@ static const mt9v034_mode_t *const s_presets[] = {
 
 static mt9v034_mode_t s_mode = {
     .name = "full", .width = 752, .height = 480,
-    .col_start = 1, .row_start = 4, .hblank = 61, .vblank = 4,
+    .col_start = 1, .row_start = 4, .hblank = 200, .vblank = 32,
     .row_bin = 0, .exposure = 100, .gain = 32,
 };
 static char s_mode_name[24] = "full";
@@ -42,6 +40,7 @@ static uint16_t s_stream_div = 1;
 static uint16_t s_stream_fps;
 static bool s_stream_pack4 = true;
 static bool s_row_noise;
+static uint16_t s_capfps;   /* 0 = sensor free-running */
 
 const mt9v034_mode_t *camera_find_preset(const char *name)
 {
@@ -73,6 +72,20 @@ static const mt9v034_mode_t *match_preset(const mt9v034_mode_t *m)
             p->hblank == m->hblank && p->vblank == m->vblank &&
             p->row_bin == m->row_bin && p->col_bin == m->col_bin &&
             p->exposure == m->exposure && p->gain == m->gain) {
+            return p;
+        }
+    }
+    return NULL;
+}
+
+static const mt9v034_mode_t *find_geometry(const mt9v034_mode_t *m)
+{
+    for (size_t i = 0; i < camera_preset_count(); i++) {
+        const mt9v034_mode_t *p = s_presets[i];
+        if (p->width == m->width && p->height == m->height &&
+            p->col_start == m->col_start && p->row_start == m->row_start &&
+            p->hblank == m->hblank && p->row_bin == m->row_bin &&
+            p->col_bin == m->col_bin) {
             return p;
         }
     }
@@ -189,6 +202,34 @@ esp_err_t camera_control_init(void)
     return err;
 }
 
+/* Convert a capture fps limit into extra vertical blanking rows.  Only the
+ * sensor is slowed down, so DMA, PSRAM traffic and the stream follow. */
+static void cap_mode(mt9v034_mode_t *m)
+{
+    if (!s_capfps) {
+        return;
+    }
+    double row = (double)((uint32_t)(m->width << m->col_bin) + m->hblank);
+    if (row < 1.0) {
+        return;
+    }
+    double rows = 24000000.0 / ((double)s_capfps * row);
+    int vb = (int)(rows + 0.5) - (int)m->height;
+    if (vb < 4) {
+        vb = 4;
+    }
+    if (vb > 30000) {
+        vb = 30000;
+    }
+    if (vb > m->vblank) {
+        m->vblank = (uint16_t)vb;
+    }
+    uint32_t max_exp = (uint32_t)m->height + m->vblank;
+    if (max_exp > 8 && m->exposure > max_exp - 8) {
+        m->exposure = (uint16_t)(max_exp - 8);
+    }
+}
+
 esp_err_t camera_set_preset(const char *name)
 {
     const mt9v034_mode_t *m = camera_find_preset(name);
@@ -204,6 +245,7 @@ esp_err_t camera_set_preset(const char *name)
     }
 
     mt9v034_mode_t want = *m;
+    cap_mode(&want);
     esp_err_t err = apply_mode_checked(&want);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "preset %s failed: %s", name, esp_err_to_name(err));
@@ -249,6 +291,47 @@ esp_err_t camera_apply_fields(int width, int height, int col_start, int row_star
         want.row_bin > 2 || want.col_bin > 2) {
         return ESP_ERR_INVALID_ARG;
     }
+
+    cap_mode(&want);
+
+    bool was_running = s_running;
+    if (was_running) {
+        mt9v_capture_stop();
+        s_running = false;
+        vTaskDelay(pdMS_TO_TICKS(30));
+    }
+    esp_err_t err = apply_mode_checked(&want);
+    if (was_running) {
+        esp_err_t serr = camera_start();
+        if (serr != ESP_OK) {
+            return serr;
+        }
+    }
+    return err;
+}
+
+esp_err_t camera_set_capture_fps(uint16_t fps)
+{
+    if (fps > 1000) {
+        fps = 1000;
+    }
+    s_capfps = fps;
+
+    /* Start from the uncapped preset when the current mode came from one, so
+     * raising the limit (or clearing it) really restores the fast timing. */
+    const mt9v034_mode_t *base = camera_find_preset(s_mode_name);
+    if (!base) {
+        /* After a reboot the capped vblank no longer matches a preset; match
+         * on geometry so capfps 0 still restores the fast timing. */
+        base = find_geometry(&s_mode);
+    }
+    mt9v034_mode_t want = base ? *base : s_mode;
+    if (base) {
+        want.name = base->name;
+    } else {
+        want.name = "custom";
+    }
+    cap_mode(&want);
 
     bool was_running = s_running;
     if (was_running) {
@@ -318,6 +401,7 @@ void camera_get_state(camera_state_t *out)
     out->stream_fps = s_stream_fps;
     out->stream_pack4 = s_stream_pack4;
     out->row_noise = s_row_noise;
+    out->cap_fps = s_capfps;
 }
 
 void camera_set_crc(bool enable)

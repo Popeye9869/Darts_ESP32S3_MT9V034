@@ -16,7 +16,6 @@ typedef struct {
     uint32_t frame_bytes;
 
     uint32_t vsy_edges;
-    uint32_t href_edges;
     double vsy_fps;
     double vsy_interval_min_us;
     double vsy_interval_max_us;
@@ -63,7 +62,6 @@ void mt9v_capture_get_stats(mt9v_capture_stats_t *out);
 /* Copy the most recent frame into an internal buffer and return it. */
 const uint8_t *mt9v_capture_last_frame(size_t *len);
 void mt9v_capture_set_crc_enabled(bool enable);
-void mt9v_capture_set_href_enabled(bool enable);
 
 /* --- Latest-frame mailbox for the web stream ---------------------------
  * The capture task publishes a downsampled copy of a completed frame into a

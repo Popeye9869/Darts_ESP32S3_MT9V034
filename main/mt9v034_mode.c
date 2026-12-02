@@ -7,9 +7,15 @@
 static const char *TAG = "mt9v034_mode";
 static bool s_row_noise;
 
+/* Full-resolution timing.  HBlank 200 / VBlank 32 (instead of the 61/4
+ * minimum) trade about 20% of the frame rate for a stable DVP: at 61/4 the
+ * last ~80 rows of a 752x480 frame drift horizontally because the GDMA has
+ * only 25 pixel clocks (about 1 us) of horizontal blank to drain each line.
+ * 200/32 leaves enough blanking per line and per frame, measured 50 fps on
+ * the 24 MHz module. */
 const mt9v034_mode_t mt9v034_mode_full = {
     .name = "full", .width = 752, .height = 480,
-    .col_start = 1, .row_start = 4, .hblank = 61, .vblank = 4,
+    .col_start = 1, .row_start = 4, .hblank = 200, .vblank = 32,
     .row_bin = 0, .exposure = 400, .gain = 64,
 };
 const mt9v034_mode_t mt9v034_mode_bin2 = {
@@ -27,14 +33,22 @@ const mt9v034_mode_t mt9v034_mode_752x60 = {
     .col_start = 1, .row_start = 214, .hblank = 61, .vblank = 4,
     .row_bin = 0, .exposure = 50, .gain = 64,
 };
+/* HBlank 500 instead of the 314 minimum: at 314 (row time 690) the sensor's
+ * VSY glitches (2..28 us intervals) and the GDMA loses frame sync, leaving
+ * dma=0 while the sensor keeps running.  500 gives 112 fps and a stable
+ * stream (measured 10 s, 0 drops). */
 const mt9v034_mode_t mt9v034_mode_376x240 = {
     .name = "376x240", .width = 376, .height = 240,
-    .col_start = 189, .row_start = 124, .hblank = 314, .vblank = 4,
+    .col_start = 189, .row_start = 124, .hblank = 500, .vblank = 4,
     .row_bin = 0, .exposure = 200, .gain = 64,
 };
+/* HBlank 688 (row time 876) instead of the 502 minimum: at 502 the VSY
+ * occasionally glitches (2 us intervals) and the GDMA stops, the same
+ * failure seen on 376x240.  688 still allows 221 fps uncapped and a stable
+ * 60 fps with capfps. */
 const mt9v034_mode_t mt9v034_mode_188x120 = {
     .name = "188x120", .width = 188, .height = 120,
-    .col_start = 283, .row_start = 184, .hblank = 502, .vblank = 4,
+    .col_start = 283, .row_start = 184, .hblank = 688, .vblank = 4,
     .row_bin = 0, .exposure = 100, .gain = 64,
 };
 /* Full field of view at 1/4 x 1/4 resolution: 4x4 binning of the whole
