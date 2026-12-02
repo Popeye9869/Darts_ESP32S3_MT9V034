@@ -523,7 +523,11 @@ esp_err_t mt9v_capture_start(uint32_t width, uint32_t height)
         .input_data_color_type = CAM_CTLR_COLOR_GRAY8,
         .output_data_color_type = CAM_CTLR_COLOR_GRAY8,
         .cam_data_width = 8,
-        .dma_burst_size = 64,
+        /* 32-byte bursts: the GDMA alignment check in
+         * esp_cam_ctlr_dvp_dma_start() requires frame_bytes % burst == 0.
+         * 188x120 = 22560 is only 32-byte aligned, while the larger modes
+         * are 64-byte aligned; 32 works for all of them. */
+        .dma_burst_size = 32,
         .pin = &pin,
         .bk_buffer_dis = 1,
         .external_xtal = 1,

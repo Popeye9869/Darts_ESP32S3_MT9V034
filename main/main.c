@@ -173,16 +173,16 @@ static int cmd_bench(int argc, char **argv)
     double vsy_fps = st.vsy_edges / sec;
     double dma_fps = st.dma_frames / sec;
     double app_fps = st.app_frames / sec;
-    double calc_fps = 27000000.0 / (((double)(st.height + m->vblank) *
-                                     (double)(st.width + m->hblank)) + 4.0);
+    double calc_fps = 24000000.0 / (((double)(st.height + m->vblank) *
+                                     (double)((st.width << m->col_bin) + m->hblank)) + 4.0);
     double vsy_ring = st.vsy_interval_avg_us > 0.0 ? 1e6 / st.vsy_interval_avg_us : 0.0;
 
-    printf("RESULT mode=%s w=%lu h=%lu hblank=%u vblank=%u row_bin=%u exp=%u "
+    printf("RESULT mode=%s w=%lu h=%lu hblank=%u vblank=%u row_bin=%u col_bin=%u exp=%u "
            "vsy_fps=%.3f vsy_ring=%.3f dma_fps=%.3f app_fps=%.3f calc_fps=%.3f "
            "vsy_edges=%lu dma_frames=%lu app_frames=%lu drops=%lu crc_frames=%lu crc_diff=%lu "
            "jitter_us=%.1f/%.1f ms=%.1f\n",
            m->name ? m->name : "?", (unsigned long)st.width, (unsigned long)st.height,
-           m->hblank, m->vblank, m->row_bin, m->exposure,
+           m->hblank, m->vblank, m->row_bin, m->col_bin, m->exposure,
            vsy_fps, vsy_ring, dma_fps, app_fps, calc_fps,
            (unsigned long)st.vsy_edges, (unsigned long)st.dma_frames,
            (unsigned long)st.app_frames, (unsigned long)st.drops,

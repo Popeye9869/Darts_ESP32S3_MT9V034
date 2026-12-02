@@ -4,6 +4,7 @@
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "driver/gpio.h"
 #include "esp_log.h"
 #include "mt9v034_i2c.h"
 #include "mt9v_capture.h"
@@ -17,6 +18,8 @@ static const mt9v034_mode_t *const s_presets[] = {
     &mt9v034_mode_752x60,
     &mt9v034_mode_376x240,
     &mt9v034_mode_188x120,
+    &mt9v034_mode_188x120_bin4,
+    &mt9v034_mode_376x240_bin2,
     &mt9v034_mode_80x60,
     &mt9v034_mode_80x30,
     &mt9v034_mode_80x15,
@@ -68,8 +71,8 @@ static const mt9v034_mode_t *match_preset(const mt9v034_mode_t *m)
         const mt9v034_mode_t *p = s_presets[i];
         if (p->width == m->width && p->height == m->height &&
             p->hblank == m->hblank && p->vblank == m->vblank &&
-            p->row_bin == m->row_bin && p->exposure == m->exposure &&
-            p->gain == m->gain) {
+            p->row_bin == m->row_bin && p->col_bin == m->col_bin &&
+            p->exposure == m->exposure && p->gain == m->gain) {
             return p;
         }
     }
@@ -87,19 +90,28 @@ static esp_err_t apply_mode_checked(const mt9v034_mode_t *want)
 
     esp_err_t err = ESP_FAIL;
     mt9v034_mode_t rb = {0};
+    /* Column binning divides the dark-column count (36 -> 18/9), which the
+     * capture layer cannot express, so row-noise correction is disabled for
+     * column-binned presets. */
+    bool row_noise = s_row_noise && want->col_bin == 0;
+    mt9v034_set_row_noise(row_noise);
     for (int attempt = 0; attempt < 3; attempt++) {
         err = mt9v034_apply_mode(want);
         vTaskDelay(pdMS_TO_TICKS(30));
         if (mt9v034_read_mode(&rb) == ESP_OK &&
             rb.width == want->width && rb.height == want->height &&
             rb.hblank == want->hblank && rb.vblank == want->vblank &&
-            rb.row_bin == want->row_bin && rb.exposure == want->exposure &&
-            rb.gain == want->gain) {
+            rb.row_bin == want->row_bin && rb.col_bin == want->col_bin &&
+            rb.exposure == want->exposure && rb.gain == want->gain) {
             err = ESP_OK;
             break;
         }
         ESP_LOGW(TAG, "mode verify attempt %d failed (%ux%u)", attempt + 1, rb.width, rb.height);
         err = ESP_ERR_INVALID_RESPONSE;
+    }
+
+    if (err != ESP_OK) {
+        mt9v034_set_row_noise(s_row_noise);
     }
 
     if (have_ctrl) {
@@ -118,6 +130,20 @@ static esp_err_t apply_mode_checked(const mt9v034_mode_t *want)
 
 esp_err_t camera_control_init(void)
 {
+    /* The adapter exposes the MT9V034 STB pin on GPIO4.  If it is left
+     * floating the sensor sits in standby: I2C still ACKs reads but every
+     * write is ignored and no VSY/HREF are generated. */
+    gpio_config_t stb = {
+        .pin_bit_mask = 1ULL << 4,
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&stb);
+    gpio_set_level(4, 0);
+    vTaskDelay(pdMS_TO_TICKS(20));
+
     bool probe_ok = (mt9v034_probe() == ESP_OK);
     if (probe_ok) {
         mt9v034_mode_t m = {0};
@@ -210,12 +236,17 @@ esp_err_t camera_apply_fields(int width, int height, int col_start, int row_star
 
     /* height is the output height; row bin multiplies the sensor rows that
      * are read.  Clamp h so h<<row_bin never exceeds the 480-row array. */
+    /* width/height are output dimensions; binning multiplies the sensor
+     * window, which must stay inside the 752x480 array. */
     if (((uint32_t)want.height << want.row_bin) > 480) {
         want.height = (uint16_t)(480 >> want.row_bin);
     }
+    if (((uint32_t)want.width << want.col_bin) > 752) {
+        want.width = (uint16_t)(752 >> want.col_bin);
+    }
 
-    if (want.width < 1 || want.width > 752 || want.height < 1 || want.height > 480 ||
-        want.row_bin > 2) {
+    if (want.width < 1 || want.height < 1 ||
+        want.row_bin > 2 || want.col_bin > 2) {
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -243,7 +274,8 @@ esp_err_t camera_start(void)
     if (s_mode.width == 0 || s_mode.height == 0) {
         return ESP_ERR_INVALID_STATE;
     }
-    esp_err_t derr = mt9v_capture_set_dark_cols(s_row_noise ? 36 : 0);
+    esp_err_t derr = mt9v_capture_set_dark_cols(
+        (s_row_noise && s_mode.col_bin == 0) ? 36 : 0);
     if (derr != ESP_OK) {
         return derr;
     }
