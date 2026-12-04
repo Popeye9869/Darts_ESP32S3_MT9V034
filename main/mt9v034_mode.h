@@ -17,6 +17,7 @@ typedef struct {
     uint16_t hblank;
     uint16_t vblank;
     uint8_t row_bin;      /* 0 = none, 1 = bin2, 2 = bin4 */
+    uint8_t col_bin;      /* 0 = none, 1 = bin2, 2 = bin4 */
     uint16_t exposure;    /* coarse shutter width in rows */
     uint16_t gain;        /* analog gain 16..64 */
 } mt9v034_mode_t;
@@ -36,6 +37,8 @@ extern const mt9v034_mode_t mt9v034_mode_bin4;
 extern const mt9v034_mode_t mt9v034_mode_752x60;
 extern const mt9v034_mode_t mt9v034_mode_376x240;
 extern const mt9v034_mode_t mt9v034_mode_188x120;
+extern const mt9v034_mode_t mt9v034_mode_188x120_bin4;
+extern const mt9v034_mode_t mt9v034_mode_376x240_bin2;
 extern const mt9v034_mode_t mt9v034_mode_80x60;
 extern const mt9v034_mode_t mt9v034_mode_80x30;
 extern const mt9v034_mode_t mt9v034_mode_80x15;

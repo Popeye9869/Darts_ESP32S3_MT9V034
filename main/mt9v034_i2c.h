@@ -10,14 +10,14 @@ extern "C" {
 
 /* The SeekFree 总钻风 module used here is in direct-I2C mode: the onboard
  * 51 MCU is bypassed and the sensor's two-wire interface is exposed on the
- * adapter's TXD/RXD pins.  The module straps S_CTRL_ADR0/1 high, so the
- * 7-bit address is 0x5C (8-bit 0xB8/0xB9).
+ * adapter's SCL/SDA pins.  S_CTRL_ADR0/1 are strapped low, so the 7-bit
+ * address is 0x48 (8-bit 0x90/0x91).
  *
- * Wiring: ESP32-S3 GPIO44 -> SCL, GPIO43 -> SDA (confirmed by scan).
+ * Wiring: ESP32-S3 GPIO2 -> SCL, GPIO1 -> SDA (confirmed by boot log).
  */
-#define MT9V034_I2C_SCL_GPIO 44
-#define MT9V034_I2C_SDA_GPIO 43
-#define MT9V034_I2C_ADDR     0x5C
+#define MT9V034_I2C_SCL_GPIO 2
+#define MT9V034_I2C_SDA_GPIO 1
+#define MT9V034_I2C_ADDR     0x48
 
 #define MT9V034_REG_CHIP_VERSION   0x00
 #define MT9V034_REG_COLUMN_START   0x01

@@ -2,23 +2,19 @@
 
 ESP32-S3 N16R8 驱动逐飞「总钻风」MT9V034 全局快门摄像头的**实测固件与帧率测试结果**。
 
-- MCU：ESP32-S3，16 MB Flash，8 MB Octal PSRAM
-- SDK：ESP-IDF **v6.0.1**
-- 采集：LCD_CAM DVP + GDMA，8-bit 灰度（GRAY8）
-- 摄像头控制：**直接 I2C**，7-bit 地址 `0x5C`（本模块的 51 单片机已旁路，转接板 TXD/RXD 即 SCL/SDA）
-- 结果：全分辨率 **68.6 fps**；80×60 **611.4 fps**；极限 80×1 **7826 fps**；长时间测试 0 丢帧
-- Web 调试台：ESP32 **STA 连接 BNGU**（密码 `12345678`），浏览器打开 `http://<ESP32 IP>/` 实时控制 + 看画面
+- MCU: ESP32-S3，16 MB Flash，8 MB Octal PSRAM
+- SDK: ESP-IDF **v6.0.1**
+- 采集: LCD_CAM DVP + GDMA，8-bit 灰度（GRAY8）
+- 摄像头控制: I2C，`0x5C`
+- Web: ESP32 STA 连接 BNGU，浏览器打开 `http://<ESP32 IP>/`
 
-![Web 调试台](docs/images/web_ui.png)
+![Web](docs/images/web_ui.png)
 
-## Web 调试台（STA）
+## Web 
 
-- 13 个模式预设、自定义窗口/消隐/曝光/增益/row bin、启动/停止、CRC、HREF 测量、寄存器读写、视频流参数、实时统计，全部在一个页面。
-- **行噪声校正默认开启**：`R0x0D[7]` + `R0x70[0]`，每行先读 36 个光学黑列做逐行暗电平抵消，DVP stride=788 后裁掉黑列；修复短曝光/USB 供电下的横条纹，帧率不变。页面可勾选对比。
-- **暗处噪点**：页面“降噪”默认做 3×3 空间 + 3 帧时间中值滤波，并把对比度增益限制在 8×；“画质优先”按钮用 4× 行时间的长曝光、gain=32 换信噪比（376×240 从 160 fps 降到 40 fps），暗处不再是满屏黑白点。
-- 视频流与采集**解耦**：采集任务把降采样帧写进 3 个 slot；网络慢时只丢流帧（`stream_drop`），采集任务不等待 socket。实测全分辨率 68.6 fps、80×60 611.4 fps、80×1 7826 fps（目标 30）时采集 `drops=0`。
+- 行噪声校正有问题。
+- 注意降噪选项
 - 视频流默认 4-bit 自适应量化 + 自动对比度 + 目标 60 fps；可在页面切换 8-bit、1/2/4/8 降采样。
-- 当前示例地址：`http://192.168.31.85/`（DHCP 可能变化，用 USB CLI `info` 查看）。
 
 详细说明、WebSocket 协议、WiFi 限制与复现步骤见 [Web 调试台文档](docs/ESP32S3_MT9V034_Web调试台.md)。
 
@@ -45,8 +41,6 @@ ESP32-S3 N16R8 驱动逐飞「总钻风」MT9V034 全局快门摄像头的**实�
 | 80x1 | 80×1 | ×1 | 2 | **7825.964** | 7826.023 | 0 |
 
 - 60 s 连续运行：80×60 = 36,684 帧；80×1 = 469,560 帧；均 0 丢帧。
-- 全帧 CRC 打开时仍能跟上 611 fps / 7826 fps，0 丢帧。
-- 80×1 是「读出时序极限」，只有 1 行像素；可用的高速档建议用 **80×60 @ 611 fps**。
 
 完整数据：[frame_rate_results.csv](docs/frame_rate_results.csv)、[longrun_results.csv](docs/longrun_results.csv)。
 
@@ -58,18 +52,21 @@ ESP32-S3 N16R8 驱动逐飞「总钻风」MT9V034 全局快门摄像头的**实�
 | VSY | GPIO6 | 帧有效 |
 | HREF | GPIO7 | 行有效 / DE |
 | PCLK | GPIO13 | 像素时钟 |
-| TXD | GPIO44 | 本模块为 I2C **SCL** |
-| RXD | GPIO43 | 本模块为 I2C **SDA** |
-| 3V3 / GND | 3V3 / GND | 3.3 V 供电，必须共地 |
+| SCL | GPIO2 | i2c SCL |
+| SDA | GPIO1 | i2c SDA |
+| STB | GPIO4 | 拉高则模块进入standby模式 |
+| EXP | GPIO5 | 外部触发曝光 | 
+| 3V3 / GND | 3V3 / GND | 3.3 V 供电 |
 
-> 模块自带 27 MHz 时钟，不需要 ESP32 输出 XCLK；也没有单独的 RESET/PWDN 引出。
+
+> 模块自带 24 MHz 时钟，不需要 ESP32 输出 XCLK；
+> 模块RESET在内部上电时通过RC拉高，
+> EXP用于外部触发曝光。 
 > 上电后传感器默认输出 752×480@60 fps；固件通过 I2C 改窗口、消隐、曝光和 row bin。
 
 ## 快速开始
 
 ```powershell
-. 'C:\Espressif\tools\Microsoft.v6.0.1.PowerShell_profile.ps1'
-cd D:\RoboMaster\Darts\Darts_ESP32S3_MT9V034
 idf.py -B build set-target esp32s3
 idf.py -B build build
 idf.py -B build -p COM34 flash

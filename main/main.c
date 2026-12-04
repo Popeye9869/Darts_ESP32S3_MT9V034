@@ -150,6 +150,15 @@ static int cmd_stream(int argc, char **argv)
     return 0;
 }
 
+static int cmd_capfps(int argc, char **argv)
+{
+    int fps = argc > 1 ? parse_int(argv[1], 0) : 0;
+    if (fps < 0) fps = 0;
+    esp_err_t err = camera_set_capture_fps((uint16_t)fps);
+    printf("CAPFPS %d (%s)\n", fps, esp_err_to_name(err));
+    return err == ESP_OK ? 0 : 1;
+}
+
 static int cmd_bench(int argc, char **argv)
 {
     int seconds = argc > 1 ? parse_int(argv[1], 5) : 5;
@@ -173,16 +182,16 @@ static int cmd_bench(int argc, char **argv)
     double vsy_fps = st.vsy_edges / sec;
     double dma_fps = st.dma_frames / sec;
     double app_fps = st.app_frames / sec;
-    double calc_fps = 27000000.0 / (((double)(st.height + m->vblank) *
-                                     (double)(st.width + m->hblank)) + 4.0);
+    double calc_fps = 24000000.0 / (((double)(st.height + m->vblank) *
+                                     (double)((st.width << m->col_bin) + m->hblank)) + 4.0);
     double vsy_ring = st.vsy_interval_avg_us > 0.0 ? 1e6 / st.vsy_interval_avg_us : 0.0;
 
-    printf("RESULT mode=%s w=%lu h=%lu hblank=%u vblank=%u row_bin=%u exp=%u "
+    printf("RESULT mode=%s w=%lu h=%lu hblank=%u vblank=%u row_bin=%u col_bin=%u exp=%u "
            "vsy_fps=%.3f vsy_ring=%.3f dma_fps=%.3f app_fps=%.3f calc_fps=%.3f "
            "vsy_edges=%lu dma_frames=%lu app_frames=%lu drops=%lu crc_frames=%lu crc_diff=%lu "
            "jitter_us=%.1f/%.1f ms=%.1f\n",
            m->name ? m->name : "?", (unsigned long)st.width, (unsigned long)st.height,
-           m->hblank, m->vblank, m->row_bin, m->exposure,
+           m->hblank, m->vblank, m->row_bin, m->col_bin, m->exposure,
            vsy_fps, vsy_ring, dma_fps, app_fps, calc_fps,
            (unsigned long)st.vsy_edges, (unsigned long)st.dma_frames,
            (unsigned long)st.app_frames, (unsigned long)st.drops,
@@ -199,34 +208,14 @@ static int cmd_capstat(int argc, char **argv)
     mt9v_capture_get_stats(&st);
     uint32_t pub = 0, drop = 0, sent = 0;
     mt9v_capture_stream_get_stats(&pub, &drop, &sent);
-    printf("CAPSTAT run=%d w=%lu h=%lu vsy=%lu href=%lu dma=%lu app=%lu drops=%lu "
+    printf("CAPSTAT run=%d w=%lu h=%lu vsy=%lu dma=%lu app=%lu drops=%lu "
            "crc=%lu diff=%lu zero=%lu ff=%lu stream_pub=%lu stream_drop=%lu stream_sent=%lu\n",
            st.running, (unsigned long)st.width, (unsigned long)st.height,
-           (unsigned long)st.vsy_edges, (unsigned long)st.href_edges,
+           (unsigned long)st.vsy_edges,
            (unsigned long)st.dma_frames, (unsigned long)st.app_frames,
            (unsigned long)st.drops, (unsigned long)st.crc_frames, (unsigned long)st.crc_diff,
            (unsigned long)st.all_zero_frames, (unsigned long)st.all_ff_frames,
            (unsigned long)pub, (unsigned long)drop, (unsigned long)sent);
-    return 0;
-}
-
-static int cmd_signals(int argc, char **argv)
-{
-    int ms = argc > 1 ? parse_int(argv[1], 1000) : 1000;
-    if (ms < 100) ms = 100;
-    mt9v_capture_stats_t st;
-    mt9v_capture_set_href_enabled(true);
-    mt9v_capture_reset_stats();
-    int64_t t0 = esp_timer_get_time();
-    vTaskDelay(pdMS_TO_TICKS(ms));
-    int64_t t1 = esp_timer_get_time();
-    mt9v_capture_get_stats(&st);
-    mt9v_capture_set_href_enabled(false);
-    double sec = (double)(t1 - t0) / 1e6;
-    printf("SIGNALS ms=%d vsy=%lu href=%lu vsy_fps=%.3f href_hz=%.1f lines_per_frame=%.2f\n",
-           ms, (unsigned long)st.vsy_edges, (unsigned long)st.href_edges,
-           st.vsy_edges / sec, st.href_edges / sec,
-           st.vsy_edges ? (double)st.href_edges / (double)st.vsy_edges : 0.0);
     return 0;
 }
 
@@ -348,9 +337,9 @@ static void register_commands(void)
         {.command = "capstart", .help = "start capture [w h]", .func = cmd_capstart},
         {.command = "capstop", .help = "stop capture", .func = cmd_capstop},
         {.command = "stream", .help = "stream [on|off] / div N / fps N", .func = cmd_stream},
+        {.command = "capfps", .help = "capfps <fps> (0 = off)", .func = cmd_capfps},
         {.command = "bench", .help = "bench [seconds]", .func = cmd_bench},
         {.command = "capstat", .help = "capture statistics", .func = cmd_capstat},
-        {.command = "signals", .help = "measure VSY/HREF", .func = cmd_signals},
         {.command = "vsy", .help = "vsy [ms]", .func = cmd_vsy},
         {.command = "crc", .help = "crc on|off", .func = cmd_crc},
         {.command = "rownoise", .help = "rownoise on|off", .func = cmd_rownoise},

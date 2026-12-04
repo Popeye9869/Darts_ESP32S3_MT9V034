@@ -106,7 +106,6 @@ static volatile uint32_t s_buf_recv[MT9V_CAP_MAX_BUFFERS];
 static uint8_t s_sample[16];
 
 static volatile uint32_t s_vsy_count;
-static volatile uint32_t s_href_count;
 static volatile uint32_t s_vsy_head;
 static volatile uint32_t s_vsy_ts[VSY_RING];
 static portMUX_TYPE s_stats_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -130,12 +129,6 @@ static void IRAM_ATTR vsy_isr(void *arg)
     s_vsy_head = idx + 1;
     s_vsy_count = s_vsy_count + 1;
     portEXIT_CRITICAL_ISR(&s_stats_mux);
-}
-
-static void IRAM_ATTR href_isr(void *arg)
-{
-    (void)arg;
-    s_href_count = s_href_count + 1;
 }
 
 static inline bool free_pop(int *idx)
@@ -255,25 +248,14 @@ static void stream_publish(const uint8_t *src)
     }
 
     if (pack4) {
-        /* Adaptive 4-bit: stretch the current frame's min/max into 16 levels
-         * before packing.  A plain >>4 loses an entire dark frame (the
-         * short-exposure 80x60 image only reaches ~14 LSB). */
-        uint8_t vmin = 255, vmax = 0;
-        for (uint16_t y = 0; y < h; y++) {
-            const uint8_t *srow = src + (size_t)(y * div) * s_stride + s_dark_cols;
-            for (uint16_t x = 0; x < w; x++) {
-                uint8_t v = srow[x * div];
-                if (v < vmin) vmin = v;
-                if (v > vmax) vmax = v;
-            }
-        }
-        uint32_t range = (vmax > vmin) ? (uint32_t)(vmax - vmin) : 1;
+        /* Linear 4-bit quantization: no per-frame auto contrast.  The host
+         * sees the raw sensor levels; select the 8-bit stream if the extra
+         * range is needed. */
         memset(dst, 0, bytes);
         for (uint16_t y = 0; y < h; y++) {
             const uint8_t *srow = src + (size_t)(y * div) * s_stride + s_dark_cols;
             for (uint16_t x = 0; x < w; x++) {
-                uint8_t v = srow[x * div];
-                uint8_t q = (uint8_t)(((uint32_t)(v - vmin) * 15u) / range);
+                uint8_t q = (uint8_t)(srow[x * div] >> 4);
                 uint32_t idx = (uint32_t)y * w + x;
                 if (idx & 1) {
                     dst[idx >> 1] |= q;
@@ -448,17 +430,6 @@ esp_err_t mt9v_capture_init(void)
     }
     ESP_RETURN_ON_ERROR(gpio_isr_handler_add(PIN_VSYNC, vsy_isr, NULL), TAG, "vsync isr");
 
-    gpio_config_t io_href = {
-        .pin_bit_mask = 1ULL << PIN_HREF,
-        .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_ENABLE,
-        .intr_type = GPIO_INTR_POSEDGE,
-    };
-    ESP_RETURN_ON_ERROR(gpio_config(&io_href), TAG, "href gpio config");
-    ESP_RETURN_ON_ERROR(gpio_isr_handler_add(PIN_HREF, href_isr, NULL), TAG, "href isr");
-    gpio_intr_disable(PIN_HREF);
-
     BaseType_t ok = xTaskCreatePinnedToCore(capture_task, "capture", 4096, NULL, 8, &s_task, 1);
     if (ok != pdPASS) {
         return ESP_ERR_NO_MEM;
@@ -523,7 +494,10 @@ esp_err_t mt9v_capture_start(uint32_t width, uint32_t height)
         .input_data_color_type = CAM_CTLR_COLOR_GRAY8,
         .output_data_color_type = CAM_CTLR_COLOR_GRAY8,
         .cam_data_width = 8,
-        .dma_burst_size = 64,
+        /* The GDMA alignment check requires frame_bytes % burst == 0.
+         * Keep 64-byte bursts for the normal (64-aligned) modes; only drop
+         * to 32 for sizes such as 188x120 (22560) that are 32-aligned. */
+        .dma_burst_size = (s_dma_bytes % 64 == 0) ? 64u : 32u,
         .pin = &pin,
         .bk_buffer_dis = 1,
         .external_xtal = 1,
@@ -638,7 +612,6 @@ void mt9v_capture_reset_stats(void)
     s_proc_count = 0;
     portENTER_CRITICAL(&s_stats_mux);
     s_vsy_count = 0;
-    s_href_count = 0;
     s_vsy_head = 0;
     portEXIT_CRITICAL(&s_stats_mux);
     xSemaphoreGive(s_lock);
@@ -657,7 +630,6 @@ void mt9v_capture_get_stats(mt9v_capture_stats_t *out)
     out->frame_bytes = (uint32_t)s_frame_bytes;
     out->running = s_running;
     out->vsy_edges = s_vsy_count;
-    out->href_edges = s_href_count;
     out->dma_frames = s_dma_frames;
     out->app_frames = s_app_frames;
     out->drops = s_drops;
@@ -711,15 +683,6 @@ void mt9v_capture_get_stats(mt9v_capture_stats_t *out)
 void mt9v_capture_set_crc_enabled(bool enable)
 {
     s_crc_enabled = enable;
-}
-
-void mt9v_capture_set_href_enabled(bool enable)
-{
-    if (enable) {
-        gpio_intr_enable(PIN_HREF);
-    } else {
-        gpio_intr_disable(PIN_HREF);
-    }
 }
 
 esp_err_t mt9v_capture_request_dump(void)

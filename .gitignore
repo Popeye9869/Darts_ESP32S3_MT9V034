@@ -1,0 +1,5 @@
+build/*
+.vscode/*
+*.log
+build_bin4/*
+sdkconfig.pre_bin4
